@@ -299,6 +299,9 @@ def install_sing_box_binary(prerelease: bool = False) -> None:
                     shutil.move(str(Path(tmpdir) / "sing-box"), str(SING_BOX_BIN))
                     break
     SING_BOX_BIN.chmod(0o755)
+    os.chown(SING_BOX_BIN, 0, 0)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", "-F", str(SING_BOX_BIN)], check=False, capture=True)
     ok(f"sing-box {tag_name} 安装成功。")
 
 
@@ -1346,6 +1349,7 @@ def uninstall_all() -> None:
     SERVICE_FILE.unlink(missing_ok=True)
     SING_BOX_BIN.unlink(missing_ok=True)
     Path("/usr/local/bin/sb").unlink(missing_ok=True)
+    Path("/usr/bin/sb").unlink(missing_ok=True)
     shutil.rmtree(CONFIG_DIR, ignore_errors=True)
     run_cmd(["systemctl", "daemon-reload"], check=False)
     ok("sing-box 已彻底卸载。")

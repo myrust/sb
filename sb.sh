@@ -38,6 +38,8 @@ else
     curl -fsSL "${RAW_URL}" -o "${SB_BIN}"
 fi
 chmod +x "${SB_BIN}"
+ln -sf "${SB_BIN}" /usr/bin/sb
+command -v restorecon >/dev/null 2>&1 && restorecon -F "${SB_BIN}" /usr/bin/sb 2>/dev/null || true
 echo "已注册全局命令：之后可直接输入 sb 打开管理菜单。"
 
 exec "${SB_BIN}" "$@"
