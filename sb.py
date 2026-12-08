@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import ipaddress
 import json
@@ -36,6 +37,15 @@ OUTPUT_FILE = CONFIG_DIR / "output.txt"
 SERVICE_FILE = Path("/etc/systemd/system/sing-box.service")
 CERT_DIR = Path("/etc/ssl/private")
 SCRIPT_RAW_BASE = "https://raw.githubusercontent.com/myrust/sb/main"
+NORD_DEFAULT_API = "https://nord.suibian.de/api/servers"
+NORD_SELECTOR_TAG = "NordVPN"
+
+ASIA_OCEANIA_CODES = {
+    "AM", "AZ", "BD", "BN", "BT", "CN", "GE", "HK", "ID", "IN", "JP",
+    "KG", "KH", "KR", "KZ", "LA", "LK", "MM", "MN", "MO", "MY", "NP",
+    "PH", "PK", "SG", "TH", "TW", "UZ", "VN",
+    "AU", "FJ", "GU", "NZ", "PG",
+}
 
 CYAN = "\033[0;36m"
 YELLOW = "\033[0;33m"
@@ -1246,6 +1256,217 @@ def install_tailscale() -> None:
 
 
 # ---------------------------------------------------------------------------
+# NordVPN 节点解包与 Telegram Mini App (Clash API) 联动
+# ---------------------------------------------------------------------------
+
+def decode_nord_servers(raw_data: Any) -> list[dict[str, Any]]:
+    """解包 https://nord.suibian.de/api/servers 紧凑 JSON 格式"""
+    if not isinstance(raw_data, list) or len(raw_data) != 2:
+        raise ValueError("NordVPN API 返回格式无效：顶层必须为 [keyCollection, countries]")
+    key_collection, countries = raw_data
+    if not isinstance(key_collection, str) or not isinstance(countries, list):
+        raise ValueError("NordVPN API 数据结构异常")
+
+    keys = [key_collection[i:i + 43] + "=" for i in range(0, len(key_collection), 43)]
+    servers: list[dict[str, Any]] = []
+
+    for country_entry in countries:
+        country_name, country_code, cities = country_entry
+        prefix = "uk" if country_code == "gb" else country_code
+
+        for city in cities:
+            default_key_idx = city[1]
+            default_group_mask = city[2]
+            has_exceptions = isinstance(city[-1], list)
+            exceptions = city[-1] if has_exceptions else []
+            end = len(city) - 1 if has_exceptions else len(city)
+
+            ip_acc = 0
+            num_acc = 0
+            exc_idx = 0
+
+            for s in range(3, end, 2):
+                p, m = city[s], city[s + 1]
+                ip_acc = (ip_acc + m) & 0xFFFFFFFF
+                ip = f"{(ip_acc >> 24) & 255}.{(ip_acc >> 16) & 255}.{(ip_acc >> 8) & 255}.{ip_acc & 255}"
+                load = p & 127
+
+                key_idx = default_key_idx
+                group_mask = default_group_mask
+                suffix = ""
+                use_prefix = True
+
+                if p < 0:
+                    exc = exceptions[exc_idx]
+                    exc_idx += 1
+                    t = exc[0]
+                    if isinstance(t, int):
+                        num_acc = t
+                        srv_id = str(t)
+                    else:
+                        srv_id = str(t)
+                        use_prefix = False
+                    if len(exc) > 1 and exc[1] != -1:
+                        key_idx = exc[1]
+                    if len(exc) > 2 and exc[2] != -1:
+                        group_mask = exc[2]
+                    if len(exc) > 4 and exc[4]:
+                        suffix = str(exc[4])
+                else:
+                    num_acc += p >> 7
+                    srv_id = str(num_acc)
+
+                base_name = f"{prefix}{srv_id}" if use_prefix else srv_id
+                tag = f"{base_name}{suffix}"
+                servers.append({
+                    "tag": tag,
+                    "ip": ip,
+                    "load": load,
+                    "peer_public_key": keys[key_idx],
+                    "country": country_name,
+                    "countryCode": country_code,
+                    "groupMask": group_mask,
+                })
+
+    return servers
+
+
+def select_nord_servers(
+    servers: list[dict[str, Any]],
+    asia_limit: int = 5,
+    other_limit: int = 1,
+) -> list[dict[str, Any]]:
+    """仅保留 Standard 分组 (groupMask & 1 != 0 且 groupMask & 4 == 0)，按 load 升序配额筛选"""
+    by_country: dict[str, list[dict[str, Any]]] = {}
+    for srv in servers:
+        mask = srv["groupMask"]
+        if (mask & 1) != 0 and (mask & 4) == 0:
+            code = srv["countryCode"].upper()
+            by_country.setdefault(code, []).append(srv)
+
+    selected: list[dict[str, Any]] = []
+    for code in sorted(by_country):
+        group = sorted(by_country[code], key=lambda s: (s["load"], s["tag"]))
+        quota = asia_limit if code in ASIA_OCEANIA_CODES else other_limit
+        if quota > 0:
+            selected.extend(group[:quota])
+    return selected
+
+
+def install_nordvpn(
+    api_url: str | None = None,
+    private_key: str | None = None,
+    asia_limit: int | None = None,
+    other_limit: int | None = None,
+    enable_clash_api: bool | None = None,
+    clash_listen: str | None = None,
+    clash_secret: str | None = None,
+    switch_route: bool | None = None,
+) -> None:
+    ensure_sing_box_installed()
+    cfg = load_config()
+
+    url = api_url or prompt("请输入 NordVPN 节点目录 API 地址", NORD_DEFAULT_API)
+    while not private_key:
+        private_key = prompt("请输入 NordLynx WireGuard private_key (仅保存于本机)")
+        if not private_key:
+            err("private_key 不能为空")
+    if not re.match(r"^[A-Za-z0-9+/]{43}=$", private_key):
+        warn("提示：输入的 private_key 似乎不是标准 44 位 Base64 WireGuard 密钥，请确认无误。")
+
+    if asia_limit is None:
+        asia_limit = prompt_int("亚太地区 (Asia+Oceania) 每个国家保留节点数", 0, 50, default=5)
+    if other_limit is None:
+        other_limit = prompt_int("全球其他国家每个国家保留节点数", 0, 50, default=1)
+
+    info(f"正在从 {url} 拉取并解包 NordVPN 节点...")
+    raw_data = http_get_json(url, timeout=30)
+    all_servers = decode_nord_servers(raw_data)
+    chosen = select_nord_servers(all_servers, asia_limit=asia_limit, other_limit=other_limit)
+    if not chosen:
+        raise RuntimeError("筛选后没有可用 NordVPN 节点，请检查配额或 API 数据。")
+
+    # 清理旧的 NordVPN selector 与对应 wireguard outbounds
+    old_selector = next(
+        (o for o in cfg.get("outbounds", []) if o.get("type") == "selector" and o.get("tag") == NORD_SELECTOR_TAG),
+        None,
+    )
+    old_nord_tags = set(old_selector.get("outbounds", [])) - {"direct"} if old_selector else set()
+    kept_outbounds = [
+        o for o in cfg.get("outbounds", [])
+        if o.get("tag") != NORD_SELECTOR_TAG and o.get("tag") not in old_nord_tags
+    ]
+    if not any(o.get("tag") == "direct" for o in kept_outbounds):
+        kept_outbounds.insert(0, {"type": "direct", "tag": "direct"})
+
+    nord_outbounds = [
+        {
+            "type": "wireguard",
+            "tag": srv["tag"],
+            "server": srv["ip"],
+            "server_port": 51820,
+            "local_address": ["10.5.0.2/32"],
+            "private_key": private_key,
+            "peer_public_key": srv["peer_public_key"],
+            "mtu": 1420,
+        }
+        for srv in chosen
+    ]
+    nord_tags = [srv["tag"] for srv in chosen]
+    selector_outbound = {
+        "type": "selector",
+        "tag": NORD_SELECTOR_TAG,
+        "outbounds": nord_tags + ["direct"],
+    }
+    cfg["outbounds"] = kept_outbounds + [selector_outbound] + nord_outbounds
+
+    if switch_route is None:
+        switch_route = prompt_yes_no(f"是否将现有入站规则的默认出站切换为 {NORD_SELECTOR_TAG}", default=False)
+    if switch_route:
+        for rule in cfg.get("route", {}).get("rules", []):
+            if "inbound" in rule and rule.get("outbound") == "direct":
+                rule["outbound"] = NORD_SELECTOR_TAG
+
+    # 可选开启 Clash API
+    if enable_clash_api is None:
+        enable_clash_api = prompt_yes_no("是否开启 experimental.clash_api 以联动 TG 控制面板", default=True)
+
+    clash_info: tuple[str, str] | None = None
+    if enable_clash_api:
+        listen_addr = clash_listen or prompt("请输入 Clash API 监听地址", "127.0.0.1:9090")
+        secret_val = clash_secret or prompt("请输入 Clash API secret (留空自动生成)") or secrets.token_urlsafe(24)
+        cfg.setdefault("experimental", {})["clash_api"] = {
+            "external_controller": listen_addr,
+            "secret": secret_val,
+        }
+        clash_info = (listen_addr, secret_val)
+
+    save_config(cfg)
+    restart_sing_box()
+
+    ok(f"已写入 {len(chosen)} 个 NordVPN 节点（总解包 {len(all_servers)} 个），Selector tag: {NORD_SELECTOR_TAG}")
+    if clash_info:
+        listen_addr, secret_val = clash_info
+        host_id = re.sub(r"[^a-zA-Z0-9_-]", "-", socket.gethostname()).lower() or "vps-1"
+        template = json.dumps(
+            {
+                "id": host_id,
+                "name": socket.gethostname(),
+                "url": "https://<你的Cloudflare-Tunnel域名>",
+                "secret": secret_val,
+                "selector": NORD_SELECTOR_TAG,
+            },
+            ensure_ascii=False,
+        )
+        print(f"\n{CYAN}=== Clash API / TG 控制面板联动信息 ==={NC}")
+        print(f"本地 Clash API 地址 : {listen_addr}")
+        print(f"Clash API Secret    : {secret_val}")
+        print(f"Selector Tag        : {NORD_SELECTOR_TAG}")
+        print("Cloudflare Workers CLASH_SERVERS Secret 条目模板：")
+        print(f"{YELLOW}{template}{NC}\n")
+
+
+# ---------------------------------------------------------------------------
 # 管理操作：查看、删除、更新、重启、卸载
 # ---------------------------------------------------------------------------
 
@@ -1373,12 +1594,13 @@ def main_menu() -> None:
         "10": ("WireGuard (WARP) Endpoint", install_wireguard_warp),
         "11": ("MASQUE Server Endpoint (1.15)", install_masque_server),
         "12": ("Tailscale Endpoint", install_tailscale),
-        "13": ("查看已保存节点", view_saved_nodes),
-        "14": ("节点管理 (删除)", manage_nodes),
-        "15": ("更新 sing-box 内核", update_core),
-        "16": ("更新本脚本", update_script),
-        "17": ("校验并重启服务", restart_and_status),
-        "18": ("卸载 sing-box", uninstall_all),
+        "13": ("NordVPN + Clash API (TG Panel 联动)", install_nordvpn),
+        "14": ("查看已保存节点", view_saved_nodes),
+        "15": ("节点管理 (删除)", manage_nodes),
+        "16": ("更新 sing-box 内核", update_core),
+        "17": ("更新本脚本", update_script),
+        "18": ("校验并重启服务", restart_and_status),
+        "19": ("卸载 sing-box", uninstall_all),
     }
 
     while True:
@@ -1390,7 +1612,7 @@ def main_menu() -> None:
         print(f"  {CYAN}[ 0]{NC} 退出")
         print("=" * 54)
 
-        choice = prompt("请选择 [0-18]", "0")
+        choice = prompt("请选择 [0-19]", "0")
         if choice == "0":
             break
         if choice in actions:
@@ -1402,7 +1624,35 @@ def main_menu() -> None:
             err("无效选择，请重新输入。")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="sing-box 管理脚本")
+    parser.add_argument("--allow-non-root", action="store_true", help="允许非 root 运行")
+    parser.add_argument("--setup-nord", action="store_true", help="直接配置 NordVPN 节点与 Clash API")
+    parser.add_argument("--nord-api", default=None, help=f"NordVPN 节点目录 API (默认: {NORD_DEFAULT_API})")
+    parser.add_argument("--nord-key", default=None, help="NordLynx WireGuard private_key")
+    parser.add_argument("--nord-asia-limit", type=int, default=None, help="亚太每个国家保留节点数 (默认: 5)")
+    parser.add_argument("--nord-other-limit", type=int, default=None, help="其他国家每个国家保留节点数 (默认: 1)")
+    parser.add_argument("--nord-route", action="store_true", help="将现有入站规则默认出站切换为 NordVPN")
+    parser.add_argument("--no-clash-api", action="store_true", help="不开启 experimental.clash_api")
+    parser.add_argument("--clash-api-listen", default=None, help="Clash API 监听地址 (默认: 127.0.0.1:9090)")
+    parser.add_argument("--clash-api-secret", default=None, help="Clash API secret (留空自动生成)")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    if os.geteuid() != 0 and "--allow-non-root" not in sys.argv:
+    args = parse_args()
+    if os.geteuid() != 0 and not args.allow_non_root:
         warn("建议使用 root 权限运行此脚本 (sudo sb)")
-    main_menu()
+    if args.setup_nord:
+        install_nordvpn(
+            api_url=args.nord_api or NORD_DEFAULT_API,
+            private_key=args.nord_key,
+            asia_limit=5 if args.nord_asia_limit is None else args.nord_asia_limit,
+            other_limit=1 if args.nord_other_limit is None else args.nord_other_limit,
+            enable_clash_api=not args.no_clash_api,
+            clash_listen=args.clash_api_listen or "127.0.0.1:9090",
+            clash_secret=args.clash_api_secret,
+            switch_route=args.nord_route,
+        )
+    else:
+        main_menu()

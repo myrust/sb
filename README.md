@@ -40,6 +40,12 @@ sb
 
 - **入站协议**：VLESS (Reality + Vision)、Hysteria2（支持 BBR 不限速或 Brutal 带宽模式）、TUIC v5、ShadowTLS v3、NaiveProxy、Shadowsocks、SOCKS5、HTTP (TLS)、Direct 端口转发
 - **Endpoints (1.14 / 1.15)**：WireGuard (WARP)、MASQUE Server (1.15)、Tailscale
+- **NordVPN + TG Panel 联动**：
+  - 自动解包 `https://nord.suibian.de/api/servers`（支持自定义 Cloudflare Workers API 地址）
+  - 仅保留 Standard 节点，按负载排序筛选（亚太每国前 5 台、其他国家每国 1 台，支持参数覆盖）
+  - 生成 `wireguard` 出站与固定 tag 为 `NordVPN` 的 `selector`
+  - 可选开启 `experimental.clash_api` 并输出 Cloudflare Workers `CLASH_SERVERS` JSON 模板
+  - 支持命令行直接部署：`sb --setup-nord --nord-key <private_key> [--nord-api <url>]`
 - **证书签发**：sing-box 原生 `certificate_providers` (ACME 自动签发与续期)、ECDSA 自签名证书、自定义证书路径
 - **节点输出**：关键参数 + URI 分享链接（安装 `qrencode` 后可自动打印终端二维码）
 - **配置校验**：每次写入配置自动执行 `sing-box check` 校验
