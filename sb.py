@@ -151,7 +151,14 @@ def http_get_text(url: str, timeout: int = 10) -> str:
 
 
 def http_download(url: str, dest: Path, timeout: int = 120) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "singbox-manager/2.0"})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "singbox-manager/2.0",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
     with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
         shutil.copyfileobj(resp, f)
 
