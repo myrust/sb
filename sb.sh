@@ -35,7 +35,7 @@ fi
 if [[ -f "${LOCAL_PY}" ]]; then
     cp -f "${LOCAL_PY}" "${SB_BIN}"
 else
-    curl -fsSL "${RAW_URL}" -o "${SB_BIN}"
+    curl -fsSL "${RAW_URL}?ts=$(date +%s)" -o "${SB_BIN}"
 fi
 chmod +x "${SB_BIN}"
 ln -sf "${SB_BIN}" /usr/bin/sb

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1554,7 +1555,7 @@ def update_core() -> None:
 def update_script() -> None:
     target = Path(__file__).resolve()
     info(f"正在从 GitHub 更新脚本至 {target} ...")
-    http_download(f"{SCRIPT_RAW_BASE}/sb.py", target)
+    http_download(f"{SCRIPT_RAW_BASE}/sb.py?ts={int(time.time())}", target)
     target.chmod(0o755)
     sb_bin = Path("/usr/local/bin/sb")
     if target != sb_bin:
