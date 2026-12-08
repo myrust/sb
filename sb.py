@@ -1386,7 +1386,7 @@ def install_nordvpn(
     if not chosen:
         raise RuntimeError("筛选后没有可用 NordVPN 节点，请检查配额或 API 数据。")
 
-    # 清理旧的 NordVPN selector 与对应 wireguard outbounds
+    # 清理旧的 NordVPN selector 与对应 wireguard endpoints/outbounds
     old_selector = next(
         (o for o in cfg.get("outbounds", []) if o.get("type") == "selector" and o.get("tag") == NORD_SELECTOR_TAG),
         None,
@@ -1399,16 +1399,27 @@ def install_nordvpn(
     if not any(o.get("tag") == "direct" for o in kept_outbounds):
         kept_outbounds.insert(0, {"type": "direct", "tag": "direct"})
 
-    nord_outbounds = [
+    kept_endpoints = [
+        e for e in cfg.get("endpoints", [])
+        if e.get("tag") not in old_nord_tags
+    ]
+
+    nord_endpoints = [
         {
             "type": "wireguard",
             "tag": srv["tag"],
-            "server": srv["ip"],
-            "server_port": 51820,
-            "local_address": ["10.5.0.2/32"],
-            "private_key": private_key,
-            "peer_public_key": srv["peer_public_key"],
+            "system": False,
             "mtu": 1420,
+            "address": ["10.5.0.2/32"],
+            "private_key": private_key,
+            "peers": [
+                {
+                    "address": srv["ip"],
+                    "port": 51820,
+                    "public_key": srv["peer_public_key"],
+                    "allowed_ips": ["0.0.0.0/0", "::/0"],
+                }
+            ],
         }
         for srv in chosen
     ]
@@ -1418,7 +1429,8 @@ def install_nordvpn(
         "tag": NORD_SELECTOR_TAG,
         "outbounds": nord_tags + ["direct"],
     }
-    cfg["outbounds"] = kept_outbounds + [selector_outbound] + nord_outbounds
+    cfg["endpoints"] = kept_endpoints + nord_endpoints
+    cfg["outbounds"] = kept_outbounds + [selector_outbound]
 
     if switch_route is None:
         switch_route = prompt_yes_no(f"是否将现有入站规则的默认出站切换为 {NORD_SELECTOR_TAG}", default=False)
