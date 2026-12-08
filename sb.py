@@ -40,6 +40,9 @@ CERT_DIR = Path("/etc/ssl/private")
 SCRIPT_RAW_BASE = "https://raw.githubusercontent.com/myrust/sb/main"
 NORD_DEFAULT_API = "https://nord.suibian.de/api/servers"
 NORD_SELECTOR_TAG = "NordVPN"
+NORD_SYNC_FILE = CONFIG_DIR / "nord_sync.json"
+NORD_TIMER_SERVICE = Path("/etc/systemd/system/singbox-nord-update.service")
+NORD_TIMER_FILE = Path("/etc/systemd/system/singbox-nord-update.timer")
 
 ASIA_OCEANIA_CODES = {
     "AM", "AZ", "BD", "BN", "BT", "CN", "GE", "HK", "ID", "IN", "JP",
@@ -1370,6 +1373,7 @@ def install_nordvpn(
     clash_listen: str | None = None,
     clash_secret: str | None = None,
     switch_route: bool | None = None,
+    enable_timer: bool | None = None,
 ) -> None:
     ensure_sing_box_installed()
     cfg = load_config()
@@ -1462,9 +1466,19 @@ def install_nordvpn(
         clash_info = (listen_addr, secret_val)
 
     save_config(cfg)
+    NORD_SYNC_FILE.write_text(
+        json.dumps({"api_url": url, "asia_limit": asia_limit, "other_limit": other_limit}, indent=2) + "\n",
+        encoding="utf-8",
+    )
     restart_sing_box()
 
     ok(f"已写入 {len(chosen)} 个 NordVPN 节点（总解包 {len(all_servers)} 个），Selector tag: {NORD_SELECTOR_TAG}")
+
+    if enable_timer is None:
+        enable_timer = prompt_yes_no("是否开启每日 04:00 自动更新 NordVPN 节点 (systemd timer)", default=True)
+    if enable_timer:
+        configure_nord_timer()
+
     if clash_info:
         listen_addr, secret_val = clash_info
         host_id = re.sub(r"[^a-zA-Z0-9_-]", "-", socket.gethostname()).lower() or "vps-1"
@@ -1484,6 +1498,71 @@ def install_nordvpn(
         print(f"Selector Tag        : {NORD_SELECTOR_TAG}")
         print("Cloudflare Workers CLASH_SERVERS Secret 条目模板：")
         print(f"{YELLOW}{template}{NC}\n")
+
+
+def configure_nord_timer() -> None:
+    """配置每日凌晨 04:00 自动更新 NordVPN 节点的 systemd timer"""
+    service_unit = """[Unit]
+Description=Update NordVPN nodes in sing-box
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 /usr/local/bin/sb --update-nord
+"""
+    timer_unit = """[Unit]
+Description=Daily NordVPN nodes update for sing-box
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+    NORD_TIMER_SERVICE.write_text(service_unit, encoding="utf-8")
+    NORD_TIMER_FILE.write_text(timer_unit, encoding="utf-8")
+    run_cmd(["systemctl", "daemon-reload"], check=False)
+    res = run_cmd(["systemctl", "enable", "--now", "singbox-nord-update.timer"], check=False, capture=True)
+    if res.returncode == 0:
+        ok("已开启每日 04:00 自动更新 NordVPN 节点 (singbox-nord-update.timer)。")
+    else:
+        warn("systemd timer 启用失败，可手动检查 systemctl status singbox-nord-update.timer")
+
+
+def update_nordvpn() -> None:
+    """无交互更新 NordVPN 节点（保留现有入站、DNS 与 Clash API 配置）"""
+    cfg = load_config()
+    sync_cfg: dict[str, Any] = {}
+    if NORD_SYNC_FILE.exists():
+        sync_cfg = json.loads(NORD_SYNC_FILE.read_text(encoding="utf-8"))
+
+    old_selector = next(
+        (o for o in cfg.get("outbounds", []) if o.get("type") == "selector" and o.get("tag") == NORD_SELECTOR_TAG),
+        None,
+    )
+    old_tags = set(old_selector.get("outbounds", [])) - {"direct"} if old_selector else set()
+
+    private_key = ""
+    for ep in cfg.get("endpoints", []):
+        if ep.get("type") == "wireguard" and (ep.get("tag") in old_tags or not old_tags):
+            if ep.get("private_key"):
+                private_key = ep["private_key"]
+                break
+    if not private_key:
+        raise RuntimeError("未在 config.json 中找到现有 NordVPN private_key，请先运行 sb 选择菜单 13 初始化。")
+
+    install_nordvpn(
+        api_url=sync_cfg.get("api_url") or NORD_DEFAULT_API,
+        private_key=private_key,
+        asia_limit=int(sync_cfg.get("asia_limit", 5)),
+        other_limit=int(sync_cfg.get("other_limit", 1)),
+        enable_clash_api=False,
+        switch_route=False,
+        enable_timer=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1585,6 +1664,10 @@ def restart_and_status() -> None:
 def uninstall_all() -> None:
     if not prompt_yes_no("确定要彻底卸载 sing-box 及所有配置吗", default=False):
         return
+    run_cmd(["systemctl", "stop", "singbox-nord-update.timer"], check=False, capture=True)
+    run_cmd(["systemctl", "disable", "singbox-nord-update.timer"], check=False, capture=True)
+    NORD_TIMER_SERVICE.unlink(missing_ok=True)
+    NORD_TIMER_FILE.unlink(missing_ok=True)
     run_cmd(["systemctl", "stop", "sing-box"], check=False, capture=True)
     run_cmd(["systemctl", "disable", "sing-box"], check=False, capture=True)
     SERVICE_FILE.unlink(missing_ok=True)
@@ -1656,6 +1739,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-clash-api", action="store_true", help="不开启 experimental.clash_api")
     parser.add_argument("--clash-api-listen", default=None, help="Clash API 监听地址 (默认: 127.0.0.1:9090)")
     parser.add_argument("--clash-api-secret", default=None, help="Clash API secret (留空自动生成)")
+    parser.add_argument("--update-nord", action="store_true", help="静默更新 NordVPN 节点列表")
+    parser.add_argument("--enable-nord-timer", action="store_true", help="开启每日 04:00 自动更新 NordVPN 节点定时任务")
     return parser.parse_args()
 
 
@@ -1663,7 +1748,11 @@ if __name__ == "__main__":
     args = parse_args()
     if os.geteuid() != 0 and not args.allow_non_root:
         warn("建议使用 root 权限运行此脚本 (sudo sb)")
-    if args.setup_nord:
+    if args.update_nord:
+        update_nordvpn()
+    elif args.enable_nord_timer:
+        configure_nord_timer()
+    elif args.setup_nord:
         install_nordvpn(
             api_url=args.nord_api or NORD_DEFAULT_API,
             private_key=args.nord_key,
