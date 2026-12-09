@@ -1436,13 +1436,11 @@ def install_nordvpn(
         for srv in chosen
     ]
     nord_tags = [srv["tag"] for srv in chosen]
-    asia_candidates = [srv for srv in chosen if srv["countryCode"].upper() in ASIA_OCEANIA_CODES]
-    default_srv = min(asia_candidates or chosen, key=lambda s: (s["load"], s["tag"]))
     selector_outbound = {
         "type": "selector",
         "tag": NORD_SELECTOR_TAG,
-        "outbounds": nord_tags + ["direct"],
-        "default": default_srv["tag"],
+        "outbounds": ["direct"] + nord_tags,
+        "default": "direct",
     }
     cfg["endpoints"] = kept_endpoints + nord_endpoints
     cfg["outbounds"] = kept_outbounds + [selector_outbound]
