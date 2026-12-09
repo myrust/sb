@@ -1436,13 +1436,17 @@ def install_nordvpn(
         for srv in chosen
     ]
     nord_tags = [srv["tag"] for srv in chosen]
+    asia_candidates = [srv for srv in chosen if srv["countryCode"].upper() in ASIA_OCEANIA_CODES]
+    default_srv = min(asia_candidates or chosen, key=lambda s: (s["load"], s["tag"]))
     selector_outbound = {
         "type": "selector",
         "tag": NORD_SELECTOR_TAG,
         "outbounds": nord_tags + ["direct"],
+        "default": default_srv["tag"],
     }
     cfg["endpoints"] = kept_endpoints + nord_endpoints
     cfg["outbounds"] = kept_outbounds + [selector_outbound]
+    cfg.setdefault("experimental", {}).setdefault("cache_file", {"enabled": True})
 
     if switch_route is None:
         switch_route = prompt_yes_no(f"是否将现有入站规则的默认出站切换为 {NORD_SELECTOR_TAG}", default=False)
